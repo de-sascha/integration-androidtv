@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 _Changes in the next release_
 
+### Added
+- Microphone buttons in apps: after pressing the microphone button of an app's search, hold the voice button and speak.
+  The speech goes to the app instead of the global voice search ([feature-and-bug-tracker#809](https://github.com/unfoldedcircle/feature-and-bug-tracker/issues/809)).
+
+### Changed
+- Voice commands are streamed while speaking instead of being sent after the voice button is released.
+
 ---
 
 ## v0.10.1 - 2026-12-07

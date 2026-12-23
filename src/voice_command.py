@@ -7,10 +7,10 @@ This module implements a voice-assistant entity for Android TV voice commands.
 
 import asyncio
 import logging
-from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
-from androidtvremote2 import VoiceStream
+from androidtvremote2 import ConnectionClosed, VoiceStream
 from ucapi import (
     AssistantError,
     AssistantErrorCode,
@@ -48,7 +48,24 @@ AUDIO_SAMPLE_FORMAT = SampleFormat.I16
 
 _LOG = logging.getLogger(__name__)
 
-_voice_stream_sessions = defaultdict[VoiceSessionKey, VoiceStream]()
+# Silence after the speech of a voice search: without it, the last word is sometimes not recognized.
+SEARCH_TAIL = bytes(4096)
+# An app needs silence to detect the end of the speech, and discards the speech if the audio just stops.
+# It is sent in real time until the app stops listening, at most this long.
+APP_TAIL_SECONDS = 3.0
+APP_TAIL_STEP_SECONDS = 0.1
+
+
+@dataclass
+class _AtvVoiceSession:
+    """Voice session with the Android TV."""
+
+    stream: VoiceStream
+    for_app: bool
+    """The session was requested by an app, e.g. with the microphone button of its search."""
+
+
+_voice_stream_sessions: dict[VoiceSessionKey, _AtvVoiceSession] = {}
 
 
 def _log_task_result(task: asyncio.Task) -> None:
@@ -148,9 +165,11 @@ class VoiceCommand(VoiceAssistant):
         try:
             old_session = _voice_stream_sessions.pop((websocket, session_id), None)
             if old_session is not None:
-                old_session.end()
+                old_session.stream.end()
+            for_app = self._device.has_voice_request
             voice_stream = await self._device.start_voice()
-            _voice_stream_sessions[websocket, session_id] = voice_stream
+            _LOG.info("[%s] Voice session started for %s", self._device.log_id, "app" if for_app else "voice search")
+            _voice_stream_sessions[websocket, session_id] = _AtvVoiceSession(voice_stream, for_app)
             # Acknowledge start; binary audio will arrive on the WS binary channel
             event = AssistantEvent(
                 type=AssistantEventType.READY,
@@ -183,10 +202,19 @@ class VoiceCommand(VoiceAssistant):
         await self._api.send_assistant_event(websocket, event)
 
 
+async def _send_app_tail(voice_stream: VoiceStream) -> None:
+    """Send silence in real time until the app stops listening."""
+    silence = bytes(int(AUDIO_SAMPLE_RATE * APP_TAIL_STEP_SECONDS) * 2 * AUDIO_CHANNELS)
+    for _ in range(round(APP_TAIL_SECONDS / APP_TAIL_STEP_SECONDS)):
+        if not voice_stream.send_chunk(silence):
+            return
+        await asyncio.sleep(APP_TAIL_STEP_SECONDS)
+
+
 async def on_voice_stream(session: VoiceSession):
     """Voice stream event handler from Integration API."""
-    voice_stream = _voice_stream_sessions.pop(session.key, None)
-    if voice_stream is None:
+    atv_session = _voice_stream_sessions.pop(session.key, None)
+    if atv_session is None:
         _LOG.warning("No voice stream available for session %d", session.session_id)
         event = AssistantEvent(
             type=AssistantEventType.ERROR,
@@ -199,6 +227,7 @@ async def on_voice_stream(session: VoiceSession):
         )
         await session.send_event(event)
         return
+    voice_stream = atv_session.stream
 
     _LOG.info(
         "Voice stream started: session=%d, %dch @ %d Hz %s",
@@ -229,34 +258,16 @@ async def on_voice_stream(session: VoiceSession):
         return
 
     total = 0
-    buffer = bytearray()
     try:
         async for chunk in session:
             total += len(chunk)
-            # --- Option A) stream directly to Android.
-            # ATTENTION: requires patching androidtvremote2 library. VOICE_CHUNK_MIN_SIZE padding needs to be disabled
-            # voice_stream.send_chunk(chunk)
+            # Returns False if the Android TV stopped listening: the remaining audio is dropped.
+            voice_stream.send_chunk(chunk)
 
-            # --- Option B) accumulate chunks until we have at least 8KB
-            # Doesn't work reliably: say "mute the volume", Google understands "set an alarm"
-            # buffer += chunk
-            # if len(buffer) >= androidtvremote2.remote.VOICE_CHUNK_MIN_SIZE:
-            #     _LOG.debug("Sending %d bytes of audio data to ATV", len(buffer))
-            #
-            #     voice_stream.send_chunk(bytes(buffer), 2.0)
-            #     buffer.clear()
-
-            # --- Option C) accumulate all chunks, then send it at once. Works best so far...
-            buffer += chunk
-
-        # An empty chunk at the end _seems_ to improve the text recognition. No idea why, but without, the last word
-        # is often not recognized or missing. If Google only publishes their API!!!!
-        buffer += b"\x00" * 4096
-
-        # flush any remaining bytes when the session iterator ends
-        if buffer:
-            _LOG.debug("Sending final %d bytes of audio data to ATV", len(buffer))
-            voice_stream.send_chunk(bytes(buffer))
+        if atv_session.for_app:
+            await _send_app_tail(voice_stream)
+        else:
+            voice_stream.send_chunk(SEARCH_TAIL)
         _LOG.info("Voice stream ended: session=%d, bytes=%d", session.session_id, total)
     except VoiceSessionClosed as ex:
         _LOG.warning(
@@ -278,6 +289,19 @@ async def on_voice_stream(session: VoiceSession):
             ),
         )
         await session.send_event(event)
+    except ConnectionClosed as ex:
+        _LOG.warning("Voice stream session %d: connection to Android TV lost: %s", session.session_id, ex)
+        event = AssistantEvent(
+            type=AssistantEventType.ERROR,
+            entity_id=session.entity_id,
+            session_id=session.session_id,
+            data=AssistantError(
+                code=AssistantErrorCode.SERVICE_UNAVAILABLE,
+                message="Connection to Android TV lost",
+            ),
+        )
+        await session.send_event(event)
+        return
     finally:
         voice_stream.end()
 

@@ -1172,8 +1172,15 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             _LOG.error("[%s] Chromecast error sending command : %s", self.log_id, ex)
         return ucapi.StatusCodes.SERVER_ERROR
 
+    @property
+    def has_voice_request(self) -> bool:
+        """Whether an app on the Android TV waits for audio, e.g. after its microphone button was pressed."""
+        return self._atv.has_voice_request
+
     async def start_voice(self) -> VoiceStream:
         """Start a streaming voice session.
+
+        If an app waits for audio, the session answers its request. Otherwise, the voice search is opened.
 
         A ``VoiceStream`` session wrapper is returned if the voice session can be established
         within the given timeout. The session needs to be closed with ``end()`` (or through the
@@ -1183,4 +1190,4 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         :raises asyncio.TimeoutError: if the device does not begin voice in time, or a voice
                                       session is already in progress.
         """
-        return await self._atv.start_voice()
+        return await self._atv.start_voice(answer_app_request=True)
