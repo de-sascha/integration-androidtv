@@ -57,6 +57,7 @@ from external_metadata import (
     get_resized_image_url,
 )
 from profiles import KeyPress, Profile
+from seek import SeekBuffer
 from util import filter_data_img_properties
 
 _LOG = logging.getLogger(__name__)
@@ -238,6 +239,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         self._muted = False
         self._connect_lock = Lock()
         self._tasks: set[asyncio.Task] = set()
+        self._seek_buffer = SeekBuffer(self._seek_chosen_position, self._track)
         self._ip_rediscovery_task: asyncio.Task | None = None
 
     def __del__(self):
@@ -1012,6 +1014,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             current_title = self.media_title
             self._media_title = status.title
             if current_title != self.media_title:
+                self._seek_buffer.cancel()
                 _LOG.debug("[%s] Chromecast Media info updated : %s", self.log_id, status)
                 update[MediaAttr.MEDIA_TITLE] = self.media_title or ""
 
@@ -1024,9 +1027,11 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             update[MediaAttr.MEDIA_DURATION] = self._media_duration
             changed_duration = True
 
-        # Update position every 30 seconds
+        # Update position every 30 seconds, but not with the old position while a new one is being chosen
         if changed_duration or (
-            current_time != self._media_position and self._last_update_position_time + 30 < time.time()
+            not self._seek_buffer.active
+            and current_time != self._media_position
+            and self._last_update_position_time + 30 < time.time()
         ):
             self._media_position = current_time
             update[MediaAttr.MEDIA_POSITION] = self._media_position
@@ -1089,6 +1094,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             self.events.emit(Events.UPDATE, self._identifier, update)
 
     def _clear_media_information(self):
+        self._seek_buffer.cancel()
         self._media_title = ""
         self._media_album = ""
         self._media_artist = ""
@@ -1099,15 +1105,35 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         self._media_image_url = ""
 
     async def media_seek(self, position: float) -> ucapi.StatusCodes:
-        """Seek the media at the given position using Google Cast."""
+        """
+        Seek the media at the given position using Google Cast.
+
+        The device seeks after a short delay, once no other position follows. The Remote gets the new position right
+        away: otherwise it repeats the command, and the next swipe on the touch slider starts at the old position.
+        """
+        if self._chromecast is None:
+            return ucapi.StatusCodes.SERVICE_UNAVAILABLE
+        position = int(position)
+        if self._seek_buffer.request(position):
+            self._report_position(position)
+        return ucapi.StatusCodes.OK
+
+    async def _seek_chosen_position(self, position: int) -> None:
         try:
             if self._chromecast is None:
-                return ucapi.StatusCodes.SERVICE_UNAVAILABLE
-            self._chromecast.media_controller.seek(position, timeout=CONNECTION_TIMEOUT)
-            return ucapi.StatusCodes.OK
+                return
+            _LOG.debug("[%s] Seeking to %d s", self.log_id, position)
+            await asyncio.to_thread(self._chromecast.media_controller.seek, position, timeout=CONNECTION_TIMEOUT)
+            self._report_position(position)
         except Exception as ex:
             _LOG.error("[%s] Chromecast error seeking command : %s", self.log_id, ex)
-        return ucapi.StatusCodes.SERVER_ERROR
+            # take over the real position with the next media status
+            self._last_update_position_time = 0
+
+    def _report_position(self, position: int) -> None:
+        self._media_position = position
+        self._last_update_position_time = time.time()
+        self.events.emit(Events.UPDATE, self._identifier, {MediaAttr.MEDIA_POSITION: position})
 
     async def volume_up(self) -> ucapi.StatusCodes:
         """Change volume up. Use Google Cast volume control if enabled, otherwise use Android TV volume control."""
