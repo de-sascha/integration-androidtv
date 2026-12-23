@@ -40,10 +40,9 @@ class SeekTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         """Create a device with a fake Google Cast connection."""
-        for name, value in (("SEEK_DELAY", 0.1), ("SEEK_REPEAT_WINDOW", 0.2)):
-            patcher = patch.object(seek, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.object(seek, "SEEK_DELAY", 0.1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         config = MagicMock(address="127.0.0.1", id="tv", use_chromecast=True, use_external_metadata=False)
         config.name = "TV"
         with patch.object(tv, "AndroidTVRemote"):
@@ -75,22 +74,47 @@ class SeekTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([540], self._seeks())
 
     async def test_position_is_reported_right_away(self):
-        """The next swipe has to start at the chosen position."""
+        """The next swipe has to start at the chosen position. One second off: the Remote keeps on sending."""
         await self._swipe([300])
-        self.assertEqual([300], self.positions)
-        self.assertEqual(300, self.tv.attributes[Attributes.MEDIA_POSITION])
+        self.assertEqual([301], self.positions)
+        self.assertEqual(301, self.tv.attributes[Attributes.MEDIA_POSITION])
+        await asyncio.sleep(0.2)
+        self.assertEqual([301, 300], self.positions)
+
+    async def test_position_at_the_end(self):
+        """There is no later position than the end."""
+        await self._swipe([934])
+        self.assertEqual([931], self.positions)
 
     async def test_old_position_is_ignored_while_choosing(self):
         """A media status between choosing and seeking has the old position."""
         await self._swipe([300])
         self.tv._last_update_position_time = 0
         await self.tv._handle_new_media_status(media_status(12))
-        self.assertEqual([300], self.positions)
+        self.assertEqual([301], self.positions)
 
-    async def test_resting_finger_seeks_once(self):
-        """The Remote repeats the position as long as the shown one moves on."""
+    async def test_resting_finger_does_not_seek(self):
+        """The Remote repeats the position until the finger is lifted."""
         await self._swipe([300] * 12, interval=0.05)
+        self.assertEqual([], self._seeks())
+        self.assertEqual([301], self.positions)
+        await asyncio.sleep(0.2)
         self.assertEqual([300], self._seeks())
+
+    async def test_touch_without_moving(self):
+        """The Remote sends the current position when it has counted up."""
+        await self._swipe([0, 0, 0])
+        await asyncio.sleep(0.2)
+        self.assertEqual([], self._seeks())
+        self.assertEqual([], self.positions)
+
+    async def test_lifting_the_finger_shortly(self):
+        """Touching the slider again continues choosing."""
+        await self._swipe([100, 200])
+        await asyncio.sleep(0.05)
+        await self._swipe([201, 250])
+        await asyncio.sleep(0.2)
+        self.assertEqual([250], self._seeks())
 
     async def test_jittering_finger_does_not_seek_continuously(self):
         """A finger trembling on the slider never chooses a position."""
@@ -100,11 +124,11 @@ class SeekTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([297], self._seeks())
 
     async def test_two_swipes(self):
-        """Every swipe seeks, also to the same position later."""
-        for _ in range(2):
-            await self._swipe([100, 200])
-            await asyncio.sleep(0.3)
-        self.assertEqual([200, 200], self._seeks())
+        """Every swipe seeks."""
+        for positions in ([100, 200], [250, 300]):
+            await self._swipe(positions)
+            await asyncio.sleep(0.2)
+        self.assertEqual([200, 300], self._seeks())
 
     async def test_next_media_cancels(self):
         """A position chosen for the previous media is dropped."""
@@ -119,7 +143,7 @@ class SeekTest(unittest.IsolatedAsyncioTestCase):
         await self._swipe([300])
         await asyncio.sleep(0.2)
         await self.tv._handle_new_media_status(media_status(12))
-        self.assertEqual([300, 12], self.positions)
+        self.assertEqual([301, 12], self.positions)
 
     async def test_without_google_cast(self):
         """Seeking needs Google Cast."""

@@ -14,8 +14,8 @@ _Changes in the next release_
 
 ### Changed
 - Voice commands are streamed while speaking instead of being sent after the voice button is released.
-- Seeking with the touch slider jumps once to the chosen position, one second after the last movement, instead of seeking
-  continuously while swiping.
+- Seeking with the touch slider jumps once to the chosen position, two seconds after lifting the finger, instead of seeking
+  continuously while swiping. Touching the slider again in the meantime continues from the chosen position.
 
 ### Fixed
 - The new media position is reported right after seeking. It took up to 30 seconds, and the next swipe on the touch slider

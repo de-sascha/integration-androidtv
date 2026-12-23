@@ -57,7 +57,7 @@ from external_metadata import (
     get_resized_image_url,
 )
 from profiles import KeyPress, Profile
-from seek import SeekBuffer
+from seek import SeekBuffer, position_while_choosing
 from util import filter_data_img_properties
 
 _LOG = logging.getLogger(__name__)
@@ -231,6 +231,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         self._media_position = 0
         self._media_duration = 0
         self._last_update_position_time: float = 0
+        self._media_position_at: float = 0
         self._media_type: MediaContentType | None = None
         self._media_image_url: str | None = None
         self._app_image_url: str = ""
@@ -1034,6 +1035,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             and self._last_update_position_time + 30 < time.time()
         ):
             self._media_position = current_time
+            self._media_position_at = time.time()
             update[MediaAttr.MEDIA_POSITION] = self._media_position
             update[MediaAttr.MEDIA_DURATION] = self._media_duration
             self._last_update_position_time = time.time()
@@ -1109,14 +1111,23 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         Seek the media at the given position using Google Cast.
 
         The device seeks after a short delay, once no other position follows. The Remote gets the new position right
-        away: otherwise it repeats the command, and the next swipe on the touch slider starts at the old position.
+        away: otherwise the next swipe on the touch slider starts at the old position.
         """
         if self._chromecast is None:
             return ucapi.StatusCodes.SERVICE_UNAVAILABLE
         position = int(position)
-        if self._seek_buffer.request(position):
-            self._report_position(position)
+        if self._seek_buffer.request(position, self._current_media_position()):
+            reported = position_while_choosing(position, self._media_duration)
+            # repeated commands: only make up for what the Remote has counted up since
+            if abs(reported - self._current_media_position()) >= 1:
+                self._report_position(reported)
         return ucapi.StatusCodes.OK
+
+    def _current_media_position(self) -> float:
+        """Return the position the Remote shows: it counts up from the last reported one while playing."""
+        if self._player_state != media_player.States.PLAYING or not self._media_position_at:
+            return self._media_position
+        return self._media_position + time.time() - self._media_position_at
 
     async def _seek_chosen_position(self, position: int) -> None:
         try:
@@ -1132,7 +1143,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
 
     def _report_position(self, position: int) -> None:
         self._media_position = position
-        self._last_update_position_time = time.time()
+        self._media_position_at = self._last_update_position_time = time.time()
         self.events.emit(Events.UPDATE, self._identifier, {MediaAttr.MEDIA_POSITION: position})
 
     async def volume_up(self) -> ucapi.StatusCodes:
