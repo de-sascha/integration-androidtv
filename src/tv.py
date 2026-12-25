@@ -72,6 +72,9 @@ BACKOFF_FACTOR: float = 1.5
 RECONNECT_DISCOVERY_DELAY = 30  # seconds before starting IP rediscovery (don't fight fast transient blips)
 RECONNECT_DISCOVERY_INTERVAL = 30  # seconds between IP rediscovery attempts
 
+POSITION_TOLERANCE: int = 3
+"""Seconds the media position may differ from the one the Remote has counted up, before it is treated as a jump."""
+
 LONG_PRESS_DELAY: float = 0.8
 
 
@@ -1036,11 +1039,13 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             update[MediaAttr.MEDIA_DURATION] = self._media_duration
             changed_duration = True
 
-        # Update position every 30 seconds, but not with the old position while a new one is being chosen
+        # Update position every 30 seconds, and right away after a jump made outside of this media player. But not with
+        # the old position while a new one is being chosen.
+        jumped = abs(current_time - self._current_media_position()) > POSITION_TOLERANCE
         if changed_duration or (
             not self._seek_buffer.active
             and current_time != self._media_position
-            and self._last_update_position_time + 30 < time.time()
+            and (jumped or self._last_update_position_time + 30 < time.time())
         ):
             self._media_position = current_time
             self._media_position_at = time.time()
