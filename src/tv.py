@@ -256,10 +256,6 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         :param max_timeout: optional maximum timeout in seconds to try connecting to the device. Default: no timeout.
         :return: True if connected or connecting, False if timeout occurred.
         """
-        # one-time initialization
-        if self._homescreen_image is None:
-            self._homescreen_image = await encode_icon_to_data_uri("config://androidtv.png")
-
         if self._state in (DeviceState.INITIALIZING, DeviceState.CONNECTING):
             _LOG.debug("[%s] Skipping init task: connection task already running", self.log_id)
             return True
@@ -715,6 +711,16 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         self.events.emit(Events.DISCONNECTED, self._identifier)
 
     # Callbacks
+    async def _get_homescreen_image(self) -> str:
+        """Return the image for the home screen, or an empty string if it is not available.
+
+        Loaded on first use: ``init()`` is only called for a newly added device, not after a restart of the driver.
+        Never ``None``: this translates to "no update", and the image of the previous app would remain on the remote.
+        """
+        if not self._homescreen_image:
+            self._homescreen_image = await encode_icon_to_data_uri("config://androidtv.png")
+        return self._homescreen_image or ""
+
     async def _apply_current_app_metadata(self, current_app: str) -> dict:
         update = {}
 
@@ -723,11 +729,13 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             homescreen_app = apps.is_homescreen_app(current_app)
             if homescreen_app or apps.is_standby_app(current_app):
                 self._clear_media_information()
+                # A late Google Cast media status must not bring the icon of the previous app back
+                self._app_image_url = ""
                 update[MediaAttr.SOURCE] = apps.IdMappings.get(current_app, current_app)
                 update[MediaAttr.MEDIA_TITLE] = ""
                 update[MediaAttr.MEDIA_ALBUM] = ""
                 update[MediaAttr.MEDIA_ARTIST] = ""
-                update[MediaAttr.MEDIA_IMAGE_URL] = self._homescreen_image
+                update[MediaAttr.MEDIA_IMAGE_URL] = await self._get_homescreen_image()
                 update[MediaAttr.MEDIA_POSITION] = 0
                 update[MediaAttr.MEDIA_DURATION] = 0
                 update[MediaAttr.STATE] = (
@@ -793,7 +801,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             # Skip applying app icon if media image from cast is present
             if not self._media_image_url:
                 if not icon_to_use:
-                    update[MediaAttr.MEDIA_IMAGE_URL] = self._homescreen_image
+                    update[MediaAttr.MEDIA_IMAGE_URL] = await self._get_homescreen_image()
                 else:
                     update[MediaAttr.MEDIA_IMAGE_URL] = icon_to_use
         except Exception:

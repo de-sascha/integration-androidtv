@@ -20,6 +20,8 @@ _Changes in the next release_
 ### Fixed
 - The new media position is reported right after seeking. It took up to 30 seconds, and the next swipe on the touch slider
   started at the old position.
+- The home screen shows its own image again. After a restart of the driver the image of the previous app remained
+  ([#149](https://github.com/unfoldedcircle/integration-androidtv/issues/149)).
 
 ---
 
