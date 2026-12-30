@@ -240,6 +240,8 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         self._app_image_url: str = ""
         self._use_app_url = not device_config.use_chromecast
         self._player_state = media_player.States.ON
+        # The app Google Cast reported media for. Only for this app, the player state tells if something is playing.
+        self._cast_app: str | None = None
         self._muted = False
         self._connect_lock = Lock()
         self._tasks: set[asyncio.Task] = set()
@@ -846,6 +848,9 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
     async def _handle_current_app_updated(self, current_app: str):
         _LOG.debug("[%s] current_app: %s", self.log_id, current_app)
         update = await self._apply_current_app_metadata(current_app)
+        # The TV also reports the same app again, whether it's playing or not
+        if update.get(MediaAttr.STATE) == media_player.States.PLAYING.value and current_app == self._cast_app:
+            update[MediaAttr.STATE] = self._player_state
         self.events.emit(Events.UPDATE, self._identifier, update)
 
     def _volume_info_updated(self, volume_info: dict[str, str | bool]) -> None:
@@ -1023,7 +1028,9 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             update[MediaAttr.STATE] = self._player_state
             # clear media info if stop playing
             if self._player_state == media_player.States.ON:
-                self._clear_media_information()
+                await self._handle_playback_ended()
+                return
+            self._cast_app = self._atv.current_app
 
         if status.album_name != self._media_album:
             self._media_album = status.album_name
@@ -1102,6 +1109,21 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
 
     def load_media_failed(self, queue_item_id: int, error_code: int) -> None:
         """Receive new media failed event from Google cast (MediaStatusListener)."""
+
+    async def _handle_playback_ended(self) -> None:
+        """Show the app instead of the media that was playing in it."""
+        self._clear_media_information()
+        update = await self._apply_current_app_metadata(self._atv.current_app or "")
+        if self._player_state != media_player.States.ON:
+            # The next media started in the meantime
+            return
+        if update.get(MediaAttr.STATE) != media_player.States.STANDBY.value:
+            update[MediaAttr.STATE] = media_player.States.ON
+        update[MediaAttr.MEDIA_ALBUM] = ""
+        update[MediaAttr.MEDIA_ARTIST] = ""
+        update[MediaAttr.MEDIA_POSITION] = 0
+        update[MediaAttr.MEDIA_DURATION] = 0
+        self.events.emit(Events.UPDATE, self._identifier, update)
 
     def new_cast_status(self, status: CastStatus) -> None:
         """Receive new cast event from Google cast (CastStatusListener)."""
