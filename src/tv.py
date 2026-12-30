@@ -72,7 +72,7 @@ BACKOFF_FACTOR: float = 1.5
 RECONNECT_DISCOVERY_DELAY = 30  # seconds before starting IP rediscovery (don't fight fast transient blips)
 RECONNECT_DISCOVERY_INTERVAL = 30  # seconds between IP rediscovery attempts
 
-POSITION_TOLERANCE: int = 3
+POSITION_TOLERANCE: int = 1
 """Seconds the media position may differ from the one the Remote has counted up, before it is treated as a jump."""
 
 LONG_PRESS_DELAY: float = 0.8
@@ -822,10 +822,20 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         if is_on:
             await self._chromecast_connect()
             update = await self._apply_current_app_metadata(current_app)
-            update[MediaAttr.STATE] = media_player.States.ON.value
+            # Also called after every reconnect, for example when the Remote wakes up. If an app is playing, that has to
+            # remain: the Remote only counts the position up while playing, and Google Cast doesn't report it again.
+            in_app = update.get(MediaAttr.STATE) == media_player.States.PLAYING.value
+            if in_app and self._player_state != media_player.States.ON:
+                update[MediaAttr.STATE] = self._player_state
+                update[MediaAttr.MEDIA_POSITION] = int(self._current_media_position())
+                update[MediaAttr.MEDIA_DURATION] = self._media_duration
+            else:
+                update[MediaAttr.STATE] = media_player.States.ON.value
         else:
             update = await self._apply_current_app_metadata(current_app)
             update[MediaAttr.STATE] = media_player.States.OFF.value
+            # The next media status has to be reported, even if it is the same as before
+            self._player_state = media_player.States.ON
 
         self.events.emit(Events.UPDATE, self._identifier, update)
 
@@ -1000,12 +1010,15 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
     async def _handle_new_media_status(self, status: MediaStatus):
         update = {}
 
-        if (
-            status.player_state
-            and GOOGLE_CAST_MEDIA_STATES_MAP.get(status.player_state, media_player.States.PLAYING) != self._player_state
-        ):
-            # PLAYING, PAUSED, IDLE
-            self._player_state = GOOGLE_CAST_MEDIA_STATES_MAP.get(status.player_state, media_player.States.PLAYING)
+        state = GOOGLE_CAST_MEDIA_STATES_MAP.get(status.player_state, media_player.States.PLAYING)
+        # YouTube is "playing" with a rate of zero while it loads the media after a jump. The Remote counts the position
+        # up while playing, so it would be ahead by that time.
+        if state == media_player.States.PLAYING and status.playback_rate == 0:
+            state = media_player.States.BUFFERING
+        state_changed = bool(status.player_state) and state != self._player_state
+        if state_changed:
+            # PLAYING, PAUSED, BUFFERING, IDLE
+            self._player_state = state
             self._last_update_position_time = 0
             update[MediaAttr.STATE] = self._player_state
             # clear media info if stop playing
@@ -1030,7 +1043,8 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
                 _LOG.debug("[%s] Chromecast Media info updated : %s", self.log_id, status)
                 update[MediaAttr.MEDIA_TITLE] = self.media_title or ""
 
-        current_time = int(status.current_time) if status.current_time else 0
+        exact_time = status.current_time or 0
+        current_time = int(exact_time)
         duration = int(status.duration) if status.duration else 0
         changed_duration = False
 
@@ -1039,16 +1053,20 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             update[MediaAttr.MEDIA_DURATION] = self._media_duration
             changed_duration = True
 
-        # Update position every 30 seconds, and right away after a jump made outside of this media player. But not with
-        # the old position while a new one is being chosen.
-        jumped = abs(current_time - self._current_media_position()) > POSITION_TOLERANCE
+        # Update position every 30 seconds, and right away with a new state or after a jump made outside of this media
+        # player. But not with the old position while a new one is being chosen.
+        jumped = abs(exact_time - self._current_media_position()) > POSITION_TOLERANCE
         if changed_duration or (
             not self._seek_buffer.active
-            and current_time != self._media_position
-            and (jumped or self._last_update_position_time + 30 < time.time())
+            and (
+                (state_changed and duration > 0)
+                or jumped
+                or (current_time != self._media_position and self._last_update_position_time + 30 < time.time())
+            )
         ):
             self._media_position = current_time
-            self._media_position_at = time.time()
+            # The full second was reached a moment earlier
+            self._media_position_at = time.time() - (exact_time - current_time)
             update[MediaAttr.MEDIA_POSITION] = self._media_position
             update[MediaAttr.MEDIA_DURATION] = self._media_duration
             self._last_update_position_time = time.time()

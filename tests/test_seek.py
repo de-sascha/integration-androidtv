@@ -29,6 +29,7 @@ def media_status(current_time: float, title: str = "News", duration: float = 934
         artist=None,
         title=title,
         current_time=current_time,
+        playback_rate=1,
         duration=duration,
         metadata_type=None,
         images=[],

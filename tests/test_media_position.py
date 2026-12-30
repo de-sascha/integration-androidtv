@@ -23,6 +23,7 @@ def _status(current_time: float, player_state: str = "PLAYING"):
         artist=None,
         title="Sermon",
         current_time=current_time,
+        playback_rate=1 if player_state == "PLAYING" else 0,
         duration=1693,
         metadata_type=None,
         images=[],
