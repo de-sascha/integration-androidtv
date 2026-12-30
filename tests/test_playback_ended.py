@@ -4,6 +4,7 @@ Tests for leaving a video with the back button: the app is still in front, but n
 Google Cast reports IDLE without any media information then, recorded from a Google TV Streamer with YouTube.
 """
 
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -36,7 +37,9 @@ class PlaybackEndedTest(unittest.IsolatedAsyncioTestCase):
             use_chromecast_volume=False,
             use_external_metadata=False,
         )
-        self.device = tv.AndroidTv("", "", config, MagicMock())
+        self.enterContext(patch("tv.MEDIA_STATUS_INTERVAL", 0.01))
+        self.loop = asyncio.get_running_loop()
+        self.device = tv.AndroidTv("", "", config, self.loop)
         self.device._chromecast_connect = AsyncMock()
         self.device._get_homescreen_image = AsyncMock(return_value="home image")
         self.sent = {Attributes.STATE: States.ON}
@@ -44,7 +47,14 @@ class PlaybackEndedTest(unittest.IsolatedAsyncioTestCase):
         await self.app(YOUTUBE)
         await self.play()
 
-    def _emit(self, _event, _identifier, update):
+    async def asyncTearDown(self):
+        """Stop asking for the media status."""
+        for task in list(self.device._tasks):
+            task.cancel()
+
+    def _emit(self, _event, _identifier, update=None):
+        if update is None:
+            return
         entity = SimpleNamespace(attributes=self.sent)
         self.sent.update(AndroidTVMediaPlayer.filter_changed_attributes(entity, update))
 
@@ -91,6 +101,63 @@ class PlaybackEndedTest(unittest.IsolatedAsyncioTestCase):
     async def test_leaving_a_video_removes_it(self):
         await self.cast("IDLE")
         self.assert_no_media()
+
+    async def test_ended_status_still_contains_the_video(self):
+        # pychromecast keeps everything that is not in the message
+        await self.play("IDLE")
+        self.assert_no_media()
+        await self.play("IDLE")
+        self.assert_no_media()
+
+    async def test_ended_twice_at_the_same_time(self):
+        lookup = self.device._apply_current_app_metadata
+
+        async def slow_lookup(package):
+            await asyncio.sleep(0.01)
+            return await lookup(package)
+
+        self.device._apply_current_app_metadata = slow_lookup
+        await asyncio.gather(self.play("IDLE"), self.play("IDLE"))
+        self.assert_no_media()
+
+    async def test_status_is_requested_until_the_video_has_ended(self):
+        # The TV doesn't report the end by itself, only if it is asked
+        requests = []
+
+        def update_status():
+            requests.append(self.device._player_state)
+            if len(requests) == 3:
+                asyncio.run_coroutine_threadsafe(self.play("IDLE"), self.loop)
+
+        self.device._chromecast = MagicMock()
+        self.device._chromecast.media_controller.update_status = update_status
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+        self.assertEqual([States.PLAYING] * 3, requests)
+        self.assert_no_media()
+        # and again for the next video
+        await self.play(title="Next")
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+        self.assertGreater(len(requests), 3)
+
+    async def test_failed_request_is_repeated(self):
+        self.device._chromecast = MagicMock()
+        self.device._chromecast.media_controller.update_status.side_effect = tv.PyChromecastError("not connected")
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        self.assertGreater(self.device._chromecast.media_controller.update_status.call_count, 2)
+
+    async def test_only_one_cast_connection(self):
+        del self.device._chromecast_connect
+        self.device._chromecast = None
+        with patch("tv.pychromecast.get_chromecast_from_host") as connect:
+            connect.return_value.socket_client.is_connected = True
+            await asyncio.gather(self.device._chromecast_connect(), self.device._chromecast_connect())
+            connect.assert_called_once()
+            self.device.disconnect()
+            await self.device._chromecast_connect()
+            self.assertEqual(2, connect.call_count)
 
     async def test_leaving_a_paused_video_removes_it(self):
         await self.play("PAUSED")

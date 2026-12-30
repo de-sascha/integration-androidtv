@@ -72,6 +72,10 @@ BACKOFF_FACTOR: float = 1.5
 RECONNECT_DISCOVERY_DELAY = 30  # seconds before starting IP rediscovery (don't fight fast transient blips)
 RECONNECT_DISCOVERY_INTERVAL = 30  # seconds between IP rediscovery attempts
 
+# Seconds between two requests of the media status while something is playing or paused. YouTube doesn't report by
+# itself that a video was left with the back button.
+MEDIA_STATUS_INTERVAL: int = 3
+
 POSITION_TOLERANCE: int = 1
 """Seconds the media position may differ from the one the Remote has counted up, before it is treated as a jump."""
 
@@ -242,6 +246,8 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
         self._player_state = media_player.States.ON
         # The app Google Cast reported media for. Only for this app, the player state tells if something is playing.
         self._cast_app: str | None = None
+        self._cast_connect_lock = Lock()
+        self._media_status_task: asyncio.Task | None = None
         self._muted = False
         self._connect_lock = Lock()
         self._tasks: set[asyncio.Task] = set()
@@ -596,6 +602,14 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
     async def _chromecast_connect(self) -> None:
         if not self._device_config.use_chromecast:
             return
+        # Called twice while connecting. A second connection would report everything twice, and never be closed.
+        async with self._cast_connect_lock:
+            if self._chromecast is not None and self._chromecast.socket_client.is_connected:
+                await self._request_media_status()
+                return
+            await self._chromecast_reconnect()
+
+    async def _chromecast_reconnect(self) -> None:
         # tear down any previous instance off-loop
         if self._chromecast is not None:
             old, self._chromecast = self._chromecast, None
@@ -623,6 +637,23 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             return cast
 
         self._chromecast = await self._loop.run_in_executor(None, _blocking_connect)
+
+    async def _request_media_status(self) -> None:
+        """Ask for the media status, the answer is a new media status event."""
+        if self._chromecast is None:
+            return
+        try:
+            await asyncio.to_thread(self._chromecast.media_controller.update_status)
+        except PyChromecastError as ex:
+            _LOG.debug("[%s] Cannot request the media status: %s", self.log_id, ex)
+
+    async def _watch_playback(self) -> None:
+        """Ask for the media status until the playback has ended."""
+        while True:
+            await asyncio.sleep(MEDIA_STATUS_INTERVAL)
+            if self._player_state == media_player.States.ON:
+                return
+            await self._request_media_status()
 
     @staticmethod
     def _safe_cast_disconnect(cast) -> None:
@@ -712,6 +743,7 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
                 self._chromecast.disconnect(timeout=0)
             except Exception:
                 pass
+        self._chromecast = None
         self._state = DeviceState.DISCONNECTED
         self.events.emit(Events.DISCONNECTED, self._identifier)
 
@@ -1026,11 +1058,18 @@ class AndroidTv(CastStatusListener, MediaStatusListener, ConnectionStatusListene
             self._player_state = state
             self._last_update_position_time = 0
             update[MediaAttr.STATE] = self._player_state
-            # clear media info if stop playing
-            if self._player_state == media_player.States.ON:
+
+        # clear media info if stop playing
+        if state == media_player.States.ON:
+            # The status still contains the information of the media that has ended
+            if state_changed:
                 await self._handle_playback_ended()
-                return
+            return
+
+        if state_changed:
             self._cast_app = self._atv.current_app
+            if self._media_status_task is None or self._media_status_task.done():
+                self._media_status_task = self._track(self._watch_playback())
 
         if status.album_name != self._media_album:
             self._media_album = status.album_name
